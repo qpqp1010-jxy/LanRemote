@@ -1,0 +1,7 @@
+// 局域网远程控制：同一个仓库里放两个互相独立的 App 模块，外加一个共享协议模块。
+// host   = 被控端（安装到鸿合白板）
+// client = 控制端（安装到手机）
+rootProject.name = "LanRemote"
+include ':protocol'
+include ':host'
+include ':client'

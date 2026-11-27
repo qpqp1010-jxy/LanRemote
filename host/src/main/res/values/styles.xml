@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 14-20：Holo 无 ActionBar（标题由布局自己画，省出竖向空间） -->
+    <style name="AppTheme" parent="@android:style/Theme.Holo.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF4F7FB</item>
+    </style>
+</resources>

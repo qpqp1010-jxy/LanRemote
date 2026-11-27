@@ -1,0 +1,45 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.lanremote.host'
+    compileSdk 33
+
+    // 固定调试签名：GitHub Actions 每次 runner 都是全新环境，默认 debug keystore 每次不同，
+    // 会导致覆盖安装报 INSTALL_FAILED_UPDATE_INCOMPATIBLE；仓库内固定 keystore 让所有产物签名一致。
+    // 仅用于内部/自用分发，正式发布请换成自己的 release keystore。
+    def sharedDebugKeystore = rootProject.file('keystore/lanremote-debug.jks')
+    if (sharedDebugKeystore.exists()) {
+        signingConfigs {
+            debug {
+                storeFile sharedDebugKeystore
+                storeType 'JKS'
+                storePassword 'android'
+                keyAlias 'lanremote'
+                keyPassword 'android'
+            }
+        }
+    }
+
+    defaultConfig {
+        applicationId "com.lanremote.host"
+        minSdk 14
+        targetSdk 33
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation project(':protocol')
+}
