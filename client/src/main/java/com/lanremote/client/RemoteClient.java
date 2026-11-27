@@ -296,6 +296,10 @@ public final class RemoteClient {
                     return;
                 }
                 if (Protocol.CMD_HELLO.equalsIgnoreCase(result.cmd)) {
+                    if (!result.ok) {
+                        failConnect(gen, result.msg.length() == 0 ? "被控端拒绝连接" : result.msg);
+                        return;
+                    }
                     HelloInfo hello = JsonCodec.decodeHello(json);
                     synchronized (this) {
                         if (gen != generation) {

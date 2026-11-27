@@ -2,33 +2,39 @@ package com.lanremote.host;
 
 import android.content.Context;
 
+import com.lanremote.protocol.FrameType;
+import com.lanremote.protocol.FrameWriter;
+import com.lanremote.protocol.JsonCodec;
 import com.lanremote.protocol.Protocol;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadFactory;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * TCP Server 主体：
- *  - ServerSocket 绑定 0.0.0.0:port，只允许一个活动客户端（新连接会踢掉旧连接）；
- *  - 所有指令在单线程池里顺序执行，避免音量/启动应用交叉执行；
- *  - 该类的所有网络操作都在工作线程，绝不在主线程。
+ *  - ServerSocket 绑定 0.0.0.0:port，支持多个控制端同时在线（默认最多 8 个）；
+ *  - 每个 ClientSession 自带读线程和独立的单线程指令队列，会话之间互不阻塞；
+ *  - 应用列表/图标、音量、启动器在 engine 内共享（见 AppRepository / AudioController）；
+ *  - 所有网络操作都在工作线程，绝不在主线程。
  */
 public final class ServerEngine implements ClientSession.Callbacks {
+    private static final int MAX_CLIENTS = 8;
+
     private final Context context;
     private final int port;
     private final String localIp;
-    private final ExecutorService commandExecutor;
     private final CommandProcessor processor;
+    private final CopyOnWriteArrayList<ClientSession> sessions =
+            new CopyOnWriteArrayList<ClientSession>();
 
     private ServerSocket serverSocket;
     private Thread acceptThread;
-    private volatile ClientSession current;
     private volatile boolean running;
 
     public ServerEngine(Context context, int port, boolean allowSu) {
@@ -36,14 +42,6 @@ public final class ServerEngine implements ClientSession.Callbacks {
         this.port = port;
         this.localIp = DeviceInfo.getLocalIp(this.context);
         this.processor = new CommandProcessor(this.context, allowSu);
-        this.commandExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "lan-command");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
     }
 
     public int getPort() {
@@ -108,17 +106,19 @@ public final class ServerEngine implements ClientSession.Callbacks {
                 continue;
             }
 
-            ClientSession old = current;
-            if (old != null) {
-                old.close("新控制端接入，断开旧连接");
+            if (sessions.size() >= MAX_CLIENTS) {
+                StatusBus.log("控制端数量已达上限 " + MAX_CLIENTS + "，拒绝：" + remote);
+                rejectBusy(socket);
+                continue;
             }
+
             try {
                 // 每次建连接时重新取一次 IP，避免 DHCP 换地址后 HELLO 里还是旧 IP
                 ClientSession session = new ClientSession(socket, remote, this,
                         DeviceInfo.getLocalIp(context), port);
-                current = session;
-                StatusBus.setClient(remote);
-                StatusBus.log("控制端已连接：" + remote);
+                sessions.add(session);
+                publishClients();
+                StatusBus.log("控制端已连接：" + remote + "（当前 " + sessions.size() + " 个）");
                 session.start();
             } catch (IOException e) {
                 StatusBus.log("创建会话失败：" + e.getMessage());
@@ -128,13 +128,29 @@ public final class ServerEngine implements ClientSession.Callbacks {
         StatusBus.log("accept 循环结束");
     }
 
+    /** 连接数满时给新客户端一个明确的 RESULT，避免它一直卡在握手等待。 */
+    private void rejectBusy(Socket socket) {
+        try {
+            FrameWriter writer = new FrameWriter(new BufferedOutputStream(socket.getOutputStream()));
+            byte[] json = Protocol.utf8(JsonCodec.encodeResult(false, Protocol.CMD_HELLO,
+                    "被控端连接数已满（最多 " + MAX_CLIENTS + " 个）", 0, false));
+            writer.write(FrameType.RESULT, json);
+            writer.closeQuietly();
+        } catch (IOException ignored) {
+        } finally {
+            closeQuietly(socket);
+        }
+    }
+
     public void stop() {
         running = false;
-        ClientSession session = current;
-        current = null;
-        if (session != null) {
+        List<ClientSession> snapshot = new ArrayList<ClientSession>(sessions);
+        for (ClientSession session : snapshot) {
             session.close("服务停止");
         }
+        sessions.clear();
+        publishClients();
+
         ServerSocket server = serverSocket;
         serverSocket = null;
         if (server != null) {
@@ -148,8 +164,6 @@ public final class ServerEngine implements ClientSession.Callbacks {
         if (thread != null) {
             thread.interrupt();
         }
-        commandExecutor.shutdownNow();
-        StatusBus.setClient("");
         StatusBus.setRunning(false, port, "");
     }
 
@@ -158,33 +172,46 @@ public final class ServerEngine implements ClientSession.Callbacks {
         if (!running) {
             return;
         }
-        try {
-            commandExecutor.execute(new Runnable() {
-                @Override
-                public void run() {
-                    processor.handle(session, text);
-                }
-            });
-        } catch (RejectedExecutionException e) {
-            StatusBus.log("指令线程已关闭，丢弃：" + text);
-        }
+        // 每个会话有自己的单线程队列：同一客户端指令保序，不同客户端互不阻塞
+        session.execute(new Runnable() {
+            @Override
+            public void run() {
+                processor.handle(session, text);
+            }
+        });
     }
 
     @Override
     public void onSessionClosed(ClientSession session, String reason) {
-        if (current == session) {
-            current = null;
-            StatusBus.setClient("");
-        }
-        StatusBus.log("连接结束：" + reason);
-        if (running) {
-            StatusBus.log("等待控制端重新连接…");
+        sessions.remove(session);
+        publishClients();
+        StatusBus.log("连接结束：" + reason + "（当前 " + sessions.size() + " 个）");
+        if (running && sessions.isEmpty()) {
+            StatusBus.log("等待控制端连接…");
         }
     }
 
     @Override
     public void log(String message) {
         StatusBus.log(message);
+    }
+
+    private void publishClients() {
+        List<ClientSession> snapshot = new ArrayList<ClientSession>(sessions);
+        if (snapshot.isEmpty()) {
+            StatusBus.setClient("");
+            return;
+        }
+        StringBuilder builder = new StringBuilder();
+        builder.append(snapshot.size()).append(" 个（");
+        for (int i = 0; i < snapshot.size(); i++) {
+            if (i > 0) {
+                builder.append(", ");
+            }
+            builder.append(snapshot.get(i).getRemote());
+        }
+        builder.append('）');
+        StatusBus.setClient(builder.toString());
     }
 
     private static void closeQuietly(Socket socket) {

@@ -23,18 +23,18 @@
 │        ├─ lan-heartbeat 线程：每 10s 发 PING，35s 无数据判定掉线                │
 │        └─ Handler(main)：所有 Listener 回调回主线程 → 更新 UI / RecyclerView    │
 └───────────────────────────────────┬──────────────────────────────────────────┘
-                                    │ TCP，长度前缀分帧（单连接、单客户端）
+                                    │ TCP，长度前缀分帧（支持多控制端并发）
 ┌───────────────────────────────────┴──────────────────────────────────────────┐
 │ 白板（被控端 host）                                                            │
 │ HostActivity（显示 IP:端口、启停服务、运行日志）                                 │
 │   └─ RemoteServerService（前台 Service，START_STICKY 保活，通知栏常驻）          │
 │        └─ ServerEngine                                                        │
-│             ├─ lan-accept 线程：ServerSocket.accept()，新连接踢掉旧连接          │
-│             ├─ ClientSession（lan-session 读线程）：读帧、回 PONG                │
-│             ├─ lan-command 单线程池：顺序执行指令（音量/按键/启动应用）           │
+│             ├─ lan-accept 线程：ServerSocket.accept()，最多 8 个并发会话        │
+│             ├─ ClientSession × N：每个会话一个读线程，读帧、回 PONG              │
+│             ├─ 每个会话独立单线程队列：同会话保序、跨会话并行                    │
 │             ├─ ShellExecutor：Runtime.exec + 可选 su -c + 超时/输出上限          │
 │             ├─ AudioController：media volume → input keyevent → AudioManager   │
-│             ├─ AppRepository：getInstalledApplications + getApplicationLabel    │
+│             ├─ AppRepository：应用列表/图标共享缓存（多客户端复用）              │
 │             └─ AppLauncher：getLaunchIntentForPackage → am start → monkey       │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -161,7 +161,7 @@ type=1 (TEXT)
 
 * 控制端：每 10s 发 `PING`；35s 没收到任何帧 → 关闭 socket 并提示“心跳超时”，支持重新连接。
 * 被控端：`socket.setSoTimeout(90s)`；90s 没读到任何帧（正常情况下每 10s 有 PING）→ 关闭会话，等待下一个控制端。
-* 单客户端：新的 `accept` 到来时先关闭旧会话（日志会记录“新控制端接入，断开旧连接”）。
+* 多客户端：每个 `accept` 建立独立会话（默认上限 8 个），一个控制端掉线不影响其他控制端；超过上限时服务端返回 `RESULT{ok:false,cmd:"HELLO"}` 后关闭连接，控制端会显示“被控端连接数已满”。
 
 ---
 
@@ -170,7 +170,8 @@ type=1 (TEXT)
 ```
 LanRemote/
 ├── settings.gradle / build.gradle / gradle.properties
-├── gradle/wrapper/gradle-wrapper.properties     # 注意：未附带 gradle-wrapper.jar
+├── gradlew / gradlew.bat                        # 自举启动器（无官方 wrapper jar，首次下载 Gradle）
+├── gradle/wrapper/gradle-wrapper.properties
 ├── .github/workflows/build.yml                  # GitHub Actions：自动编译两个 APK
 ├── .gitattributes                               # 换行/二进制规则
 ├── keystore/lanremote-debug.jks                 # 固定调试签名（CI 产物可覆盖安装）
@@ -193,7 +194,7 @@ LanRemote/
 │       ├── java/com/lanremote/host/
 │       │   ├── HostActivity.java         # IP:端口展示、启停、权限引导、日志
 │       │   ├── RemoteServerService.java  # 前台 Service、通知、START_STICKY
-│       │   ├── ServerEngine.java         # ServerSocket / accept / 单客户端管理
+│       │   ├── ServerEngine.java         # ServerSocket / accept / 多客户端会话管理
 │       │   ├── ClientSession.java        # 单条连接：读帧、回 PONG、发结果/图标
 │       │   ├── CommandProcessor.java     # 指令分发（单线程执行）
 │       │   ├── ShellExecutor.java        # Runtime.exec + su -c + 超时
@@ -215,8 +216,9 @@ LanRemote/
 │       │   └── Prefs.java          # 记住上次 IP/端口
 │       └── res/ layout/values/values-v21/mipmap-*
 └── tools/
-    ├── lan_probe.py     # PC 端协议联调脚本（无需手机即可验证被控端）
-    └── make_icons.py    # 生成启动图标/通知小图标
+    ├── lan_probe.py          # PC 端协议联调脚本（无需手机即可验证被控端）
+    ├── multi_client_test.py  # 多控制端并发验证（N 个客户端同时连，检查不互踢）
+    └── make_icons.py         # 生成启动图标/通知小图标
 ```
 
 ---
@@ -283,6 +285,30 @@ LanRemote/
 | 布局 | 全部用 `layout_marginLeft/Right`，不用 `marginStart`，避免 API 17 属性 |
 | RecyclerView | `androidx.recyclerview:recyclerview:1.2.1`（minSdk 14） |
 
+### 4.7 多控制端并发（一个白板接多部手机）
+
+服务端不再“踢掉旧连接”，而是同时维护多个 `ClientSession`（默认上限 8 个）：
+
+| 维度 | 做法 |
+| --- | --- |
+| 会话隔离 | 每个 `ClientSession` 有自己的读线程 + 单线程指令队列；一个客户端的 `LIST_APPS` 不会阻塞另一个客户端的音量/按键 |
+| 共享资源 | 所有会话共用同一个 `CommandProcessor` / `AudioController` / `AppLauncher`；音量操作本身 `synchronized`，不会并发冲突 |
+| 应用列表 | `AppRepository` 缓存列表 5 秒：多客户端同时拉取只扫描一次 `getInstalledApplications`，之后各自发送（协议不变） |
+| 图标 | 96×96 PNG 按包名进 LRU，多个控制端复用同一份编码结果，不再重复压缩 |
+| 上限 | `MAX_CLIENTS = 8`；满了会回 `RESULT{ok:false,cmd:"HELLO"}`，控制端提示“被控端连接数已满” |
+| 状态显示 | 被控端界面显示“已连接控制端：N 个（ip:port, …）” |
+
+控制端协议完全没变，仍是“连上 → HELLO → 发指令”；两个控制端同时发指令时，按各自队列顺序执行，结果只回给发起者。
+
+验证脚本（3 个客户端同时连、各发一条 `VOL_GET`，旧版会在第二个连接进来时踢掉第一个并 FAIL）：
+
+```bash
+python tools/multi_client_test.py --host 192.168.1.51 --port 8899 --clients 3
+```
+
+> 说明：目前控制端 App 仍是“一次连一个被控端”。如果你需要**一个控制端同时管理多台白板**
+> （每台独立的应用列表/图标、可切换），那是控制端 UI 层的下一项改造，可以在此基础上继续做。
+
 ---
 
 ## 5. 构建
@@ -291,6 +317,10 @@ LanRemote/
 
 仓库自带 `.github/workflows/build.yml`：push 到 `main`/`master`、提 PR、打 `v*` 标签或手动 Run workflow，
 都会在 Ubuntu runner 上装好 JDK 17 + Android SDK 33 + Gradle 7.6.4，编译两个 APK 并上传 artifact。
+
+> SDK 直接使用 GitHub 托管 runner 预装的 Android SDK（`$ANDROID_HOME`），不再依赖
+> `android-actions/setup-android` —— 该 action 默认安装的 `tools` 包已从 SDK 仓库下架，
+> 会报 `Failed to find package 'tools'` 并让 job 失败。
 
 **① 推到 GitHub**
 
@@ -358,8 +388,7 @@ git push origin v1.0.0
 
 ```bash
 # Android Studio：直接 Open 本目录（LanRemote），Sync 后运行 host / client 两个配置
-# 命令行（仓库未附带 gradle-wrapper.jar，先让本地 Gradle 生成 wrapper）：
-gradle wrapper --gradle-version 7.6.4
+# 命令行（仓库自带自举 gradlew，首次会自动下载 Gradle 7.6.4，见 §5.4）：
 ./gradlew :host:assembleDebug :client:assembleDebug      # Windows: gradlew.bat ...
 ```
 
@@ -370,9 +399,8 @@ host/build/outputs/apk/debug/host-debug.apk       # 被控端
 client/build/outputs/apk/debug/client-debug.apk   # 控制端
 ```
 
-> 仓库里只给了 `gradle/wrapper/gradle-wrapper.properties`，没有二进制 `gradle-wrapper.jar`。
-> 用 Android Studio 打开一次（选择使用本机 Gradle 或让 Studio 生成 wrapper）即可；
-> 或者本机装 Gradle 7.6.4 执行 `gradle wrapper`，之后就能用 `gradlew`。
+> 仓库没有官方 `gradle-wrapper.jar`，`gradlew`/`gradlew.bat` 是自举脚本（首次下载并缓存 Gradle 7.6.4）。
+> 想换成官方 wrapper：本机装 Gradle 7.6.4 后执行 `gradle wrapper --gradle-version 7.6.4`，会覆盖这两个脚本。
 > 首次构建需要联网下载 AGP 与 `androidx.recyclerview`。
 
 **构建环境排错**
@@ -383,8 +411,53 @@ client/build/outputs/apk/debug/client-debug.apk   # 控制端
 | 提示 `minSdkVersion 14` 过低（极少数新版 AGP） | 保持本仓库的 AGP 7.4.2；或把 `minSdk` 提到 16（Android 4.1），代码无需改动 |
 | `Namespace not specified` | 确认用的是 AGP 7.3+；`build.gradle` 里已有 `namespace`，Manifest 里不要再写 `package=` |
 | 下载依赖失败 | 配置国内镜像（阿里云 Maven）或代理，`androidx.recyclerview` 必须能拉到 |
-| CI 里 `SDK location not found` | 看 workflow 的 `Set up Android SDK` / `Install Android platform 33` 两步日志，确认 `ANDROID_HOME` 已设置 |
+| CI 里 `SDK location not found` | 看 workflow 的 `Set up Android SDK` 日志，确认 `ANDROID_HOME` 已写入 `$GITHUB_ENV` |
+| CI 里 `Failed to find package 'tools'` | `android-actions/setup-android@v3` 默认安装已下架的 `tools` 包；本仓库已改为直接用 runner 预装 SDK。若你保留该 action，给它传 `packages: 'platform-tools'` |
 | CI 里 `Resource not found: platforms;android-33` | sdkmanager 许可证没接受成功，重跑 workflow（脚本里已 `yes \| sdkmanager --licenses`） |
+
+### 5.4 兼容 GitHub 默认 Android CI 模板
+
+GitHub 建仓时给的默认模板是：
+
+```yaml
+    - name: Grant execute permission for gradlew
+      run: chmod +x gradlew
+    - name: Build with Gradle
+      run: ./gradlew build
+```
+
+它在本仓库原先**直接失败**：仓库没有 `gradlew`（也没有 `gradle-wrapper.jar`）。现在补了
+**自举版 `gradlew` / `gradlew.bat`**：
+
+* 首次执行从 `services.gradle.org` 下载 Gradle 7.6.4（尽力做 SHA-256 校验），
+  解压到 `~/.gradle/wrapper/lanremote`，会被 `actions/setup-java` 的 `cache: gradle` 缓存；
+* 参数原样转发，`./gradlew build`、`./gradlew :host:assembleDebug` 等用法与官方一致；
+* 默认模板用 JDK 11 也能编译（AGP 7.4.2 最低 JDK 11，推荐 17）。
+
+但默认模板还有两个问题：
+
+1. **拿不到 APK**：它只执行 `./gradlew build`，没有 `actions/upload-artifact`，跑完 runner 就回收了；
+2. `build` 包含 lint 和 release 变体，比只打 debug 慢；lint 告警可能中断构建
+   （已在 `build.gradle` 里设置 `lint { abortOnError false }`）。
+
+因此推荐直接用 `.github/workflows/build.yml`。如果你就想保留默认模板，把最后两步换成：
+
+```yaml
+    - name: Build debug APKs
+      run: chmod +x gradlew && ./gradlew :host:assembleDebug :client:assembleDebug
+
+    - name: Upload APKs
+      uses: actions/upload-artifact@v4
+      with:
+        name: LanRemote-apks
+        path: |
+          host/build/outputs/apk/debug/host-debug.apk
+          client/build/outputs/apk/debug/client-debug.apk
+```
+
+> 两个 workflow 同时存在会重复构建，保留一个即可。
+> 如果 runner 没有 `platforms;android-33` 且自动下载失败（看日志里的 `Failed to install`），
+> 在 build 前加一步：`sdkmanager --install "platforms;android-33" "build-tools;33.0.2"`。
 
 ---
 
@@ -437,7 +510,8 @@ client/build/outputs/apk/debug/client-debug.apk   # 控制端
 | 8 | 手机点音量/按键/应用 | 白板响应；手机底部显示执行结果（失败为红字） |
 | 9 | 手机杀进程重开 | 能自动记住 IP/端口；重新连接时被控端日志出现“新控制端接入” |
 | 10 | 手机开飞行模式再恢复 | 控制端 35s 内提示心跳超时；恢复后重连成功 |
-| 11 | 白板杀掉 App 再打开 | 服务可重新启动；若开了自启，重启白板后服务自动运行 |
+| 11 | 多控制端并发 | `python tools/multi_client_test.py --host <白板IP> --port 8899 --clients 3` 输出 `PASS`；被控端显示“3 个（…）” |
+| 12 | 白板杀掉 App 再打开 | 服务可重新启动；若开了自启，重启白板后服务自动运行 |
 
 调试命令：
 
@@ -497,6 +571,8 @@ media: Permission denied
 | --- | --- |
 | 手机提示“连接被拒绝” | 被控端服务没启动 / 端口填错 / 白板防火墙拦截 |
 | 连接超时 | 不在同一网段 / 路由器 AP 隔离 / IP 变了（DHCP 重新分配） |
+| 两个控制端互相顶掉 | v1.1 起被控端支持最多 8 个并发控制端；互相顶掉说明装的还是旧 host APK，重装最新版即可 |
+| 提示“被控端连接数已满” | 已有 8 个控制端在线，等一个断开再连 |
 | 连上但应用列表为空 | 没声明 `QUERY_ALL_PACKAGES`，或 Android 11+ 安装的是旧包，重装即可 |
 | 图标显示默认图标 | 该应用图标解析失败（极少见）；控制端会继续用默认图标，不影响点击启动 |
 | 点应用没反应 | Android 10+ 后台启动限制 → 授予悬浮窗/root；看被控端日志与 `RESULT` 的 `msg` |

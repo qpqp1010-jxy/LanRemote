@@ -20,18 +20,22 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 已安装应用读取：
+ * 已安装应用读取（多个控制端共享同一份缓存）：
  *  1) getInstalledApplications 遍历（Android 11+ 需要 QUERY_ALL_PACKAGES）；
  *  2) getLaunchIntentForPackage == null 的应用直接过滤；
  *  3) 显示名称用 getApplicationLabel；
- *  4) 图标统一缩放到 96x96 并压成 PNG，按包名做 LRU 缓存（一次列表只算一次）。
+ *  4) 图标统一缩放到 96x96 并压成 PNG，按包名做 LRU 缓存；
+ *  5) 应用列表缓存 5 秒，两个控制端同时拉列表时只扫描一次。
  */
 public final class AppRepository {
     public static final int ICON_SIZE = 96;
+    private static final long APP_LIST_TTL_MS = 5000L;
 
     private final Context context;
     private final PackageManager packageManager;
     private final LruCache<String, byte[]> iconCache;
+    private List<AppMeta> cachedApps;
+    private long cachedAppsAt;
 
     public AppRepository(Context context) {
         this.context = context.getApplicationContext();
@@ -51,7 +55,11 @@ public final class AppRepository {
         };
     }
 
-    public List<AppMeta> listLaunchableApps() {
+    public synchronized List<AppMeta> listLaunchableApps() {
+        long now = System.currentTimeMillis();
+        if (cachedApps != null && (now - cachedAppsAt) < APP_LIST_TTL_MS) {
+            return new ArrayList<AppMeta>(cachedApps);
+        }
         List<AppMeta> result = new ArrayList<AppMeta>();
         List<ApplicationInfo> installed;
         try {
@@ -90,11 +98,13 @@ public final class AppRepository {
                 return collator.compare(left.name, right.name);
             }
         });
-        return result;
+        cachedApps = result;
+        cachedAppsAt = System.currentTimeMillis();
+        return new ArrayList<AppMeta>(result);
     }
 
-    /** 返回 96x96 PNG 字节；失败返回 null（接收端会显示默认图标）。 */
-    public byte[] loadIconPng(String pkg) {
+    /** 返回 96x96 PNG 字节；失败返回 null（接收端会显示默认图标）。多会话共享缓存。 */
+    public synchronized byte[] loadIconPng(String pkg) {
         if (pkg == null || pkg.length() == 0) {
             return null;
         }

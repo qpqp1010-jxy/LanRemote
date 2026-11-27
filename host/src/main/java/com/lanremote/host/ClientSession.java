@@ -14,11 +14,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 
 /**
- * 一个控制端连接 = 一个 ClientSession。
+ * 一个控制端连接 = 一个 ClientSession（支持多会话并存）。
  *
- * 读线程：只做“读帧 + 分发”（PING 立即回 PONG；文本指令交给引擎的单线程执行器）。
+ * 读线程：只做“读帧 + 分发”（PING 立即回 PONG；文本指令交给本会话的单线程队列）。
  * 写：FrameWriter 内部 synchronized，读线程回 PONG 与执行线程回结果不会互相打断帧。
  */
 final class ClientSession {
@@ -37,6 +41,7 @@ final class ClientSession {
     private final int port;
     private final InputStream input;
     private final FrameWriter writer;
+    private final ExecutorService commandExecutor;
     private volatile boolean closed;
 
     ClientSession(Socket socket, String remote, Callbacks callbacks, String localIp, int port)
@@ -48,6 +53,14 @@ final class ClientSession {
         this.port = port;
         this.input = new BufferedInputStream(socket.getInputStream());
         this.writer = new FrameWriter(new BufferedOutputStream(socket.getOutputStream()));
+        this.commandExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable runnable) {
+                Thread thread = new Thread(runnable, "lan-cmd");
+                thread.setDaemon(true);
+                return thread;
+            }
+        });
     }
 
     void start() {
@@ -64,6 +77,22 @@ final class ClientSession {
 
     boolean isClosed() {
         return closed;
+    }
+
+    String getRemote() {
+        return remote;
+    }
+
+    /** 交给本会话的单线程队列执行：同一客户端保序，不同客户端互不阻塞。 */
+    void execute(Runnable task) {
+        if (closed) {
+            return;
+        }
+        try {
+            commandExecutor.execute(task);
+        } catch (RejectedExecutionException e) {
+            callbacks.log("指令队列已关闭，丢弃任务");
+        }
     }
 
     private void readLoop() {
@@ -162,7 +191,7 @@ final class ClientSession {
         send(FrameType.RESULT, json);
     }
 
-    void close(String reason) {
+    synchronized void close(String reason) {
         if (closed) {
             return;
         }
@@ -171,6 +200,7 @@ final class ClientSession {
             socket.close();
         } catch (IOException ignored) {
         }
+        commandExecutor.shutdownNow();
         callbacks.onSessionClosed(this, reason);
     }
 
