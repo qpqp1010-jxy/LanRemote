@@ -31,8 +31,8 @@ android {
         applicationId "com.lanremote.client"
         minSdk 14
         targetSdk 33
-        versionCode 2
-        versionName "1.1"
+        versionCode 3
+        versionName "1.2"
     }
 
     buildTypes {

@@ -228,7 +228,12 @@ public class MainActivity extends Activity implements RemoteClient.Listener {
             toast("请先连接被控端");
             return;
         }
-        client.sendCommand(command);
+        try {
+            // sendCommand 只把指令放入 lan-writer 队列，真正的 Socket 写在后台线程
+            client.sendCommand(command);
+        } catch (RuntimeException e) {
+            tvMessage.setText("发送失败：" + e);
+        }
     }
 
     // ------------------------------------------------------------------

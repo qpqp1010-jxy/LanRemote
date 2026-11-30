@@ -28,7 +28,9 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +41,8 @@ import java.util.concurrent.TimeUnit;
  * 线程模型：
  *  - connect() 立刻返回，真正的 socket.connect 在 "lan-connect" 线程；
  *  - 读帧在 "lan-reader" 线程；
+ *  - 所有指令写 Socket 都在 "lan-writer" 单线程（按钮点击只入队，避免主线程网络操作
+ *    触发 NetworkOnMainThreadException 直接闪退）；
  *  - "lan-heartbeat" 每 10s 发 PING，35s 收不到任何数据判定掉线；
  *  - 所有 Listener 回调都被 post 到主线程。
  *
@@ -90,6 +94,16 @@ public final class RemoteClient {
     private volatile int port = Protocol.DEFAULT_PORT;
     private volatile String deviceName = "";
     private int generation;
+
+    /** 单线程写队列：保证指令顺序，且绝不在主线程做 Socket 写。 */
+    private final ExecutorService writeExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, "lan-writer");
+            thread.setDaemon(true);
+            return thread;
+        }
+    });
 
     private RemoteClient() {
     }
@@ -161,12 +175,12 @@ public final class RemoteClient {
         dispatchDisconnected(wasConnected ? "已断开连接" : "已取消连接");
     }
 
-    public boolean sendCommand(String command) {
+    public boolean sendCommand(final String command) {
         if (command == null || command.length() == 0) {
             return false;
         }
-        FrameWriter currentWriter;
-        int gen;
+        final FrameWriter currentWriter;
+        final int gen;
         synchronized (this) {
             currentWriter = connected ? writer : null;
             gen = generation;
@@ -176,11 +190,20 @@ public final class RemoteClient {
             return false;
         }
         try {
-            currentWriter.writeText(command);
-            postLog("→ " + command);
+            writeExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        currentWriter.writeText(command);
+                        postLog("→ " + command);
+                    } catch (IOException e) {
+                        connectionLost(gen, "发送失败：" + e.getMessage());
+                    }
+                }
+            });
             return true;
-        } catch (IOException e) {
-            connectionLost(gen, "发送失败：" + e.getMessage());
+        } catch (RejectedExecutionException e) {
+            dispatchError("发送队列已关闭");
             return false;
         }
     }

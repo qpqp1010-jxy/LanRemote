@@ -58,12 +58,18 @@ def connect(host, port, index):
 
 
 def read_result(sock):
-    while True:
-        frame_type, payload = recv_frame(sock)
-        if frame_type == RESULT:
-            return json.loads(payload.decode("utf-8"))
-        if frame_type == PING:
-            sock.sendall(struct.pack(">BI", PONG, 0))
+    try:
+        while True:
+            frame_type, payload = recv_frame(sock)
+            if frame_type == RESULT:
+                return json.loads(payload.decode("utf-8"))
+            if frame_type == PING:
+                sock.sendall(struct.pack(">BI", PONG, 0))
+    except ConnectionError as exc:
+        raise RuntimeError(
+            "连接在收到结果前被关闭：如果被测端仍是旧版（单客户端），"
+            "新连接会把先连的客户端踢掉；请安装 v1.1+ 的被控端 APK，"
+            "强制停止 App 后重新启动服务再试") from exc
 
 
 def main():

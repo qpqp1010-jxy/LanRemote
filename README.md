@@ -20,6 +20,7 @@
 │   └─ RemoteClient（进程内单例，旋转屏幕不断线）                                │
 │        ├─ lan-connect  线程：Socket.connect(ip, port, 6s)                     │
 │        ├─ lan-reader   线程：FrameCodec.read → 按 type 分发                     │
+│        ├─ lan-writer   线程：所有指令写 Socket（按钮点击只入队）                │
 │        ├─ lan-heartbeat 线程：每 10s 发 PING，35s 无数据判定掉线                │
 │        └─ Handler(main)：所有 Listener 回调回主线程 → 更新 UI / RecyclerView    │
 └───────────────────────────────────┬──────────────────────────────────────────┘
@@ -265,6 +266,7 @@ LanRemote/
 ### 4.5 控制端的连接与重连
 
 * 连接/断开全部异步：`connect()` 立即返回，`lan-connect` 线程完成 `connect(timeout=6s)`。
+* **所有 Socket 写都在 `lan-writer` 单线程**：音量/按键/刷新/自动拉列表等按钮点击只是把指令入队，绝不在主线程写 Socket。Android 从 API 11 起在主线程做 `SocketOutputStream.write()` 会抛 `NetworkOnMainThreadException`，表现为“点按钮 App 直接闪退、指令没发出去”（1.1 及以前版本的问题，1.2 修复）。
 * 握手：服务端连接后立即发 `RESULT{cmd:HELLO}`；控制端在收到首帧前 `setSoTimeout(8s)`，超时提示“握手超时”；收到后改为无限等待。
 * 心跳：`ScheduledExecutorService` 每 10s 发 `PING`，35s 无数据判死并回调 `onDisconnected`。
 * `generation` 计数器丢弃旧连接的迟到回调，避免“上一次连接的报错覆盖新连接状态”。
@@ -577,6 +579,7 @@ media: Permission denied
 | 图标显示默认图标 | 该应用图标解析失败（极少见）；控制端会继续用默认图标，不影响点击启动 |
 | 点应用没反应 | Android 10+ 后台启动限制 → 授予悬浮窗/root；看被控端日志与 `RESULT` 的 `msg` |
 | 音量按钮返回失败 | 看被控端日志：`shell ... 未生效` + `AudioManager ...`；确认媒体流没被静音、音量上限 |
+| 点音量/按键按钮 App 闪退 | 1.1 及以前在主线程写 Socket 会抛 `NetworkOnMainThreadException`；安装 1.2+（写操作已移到 `lan-writer`） |
 | 白板重启后服务没起 | 自启开关是否打开；系统是否禁止了自启动；`RECEIVE_BOOT_COMPLETED` 是否被 ROM 拦截 |
 | 白板 IP 显示 `0.0.0.0` | 网卡还没拿到地址（Wi-Fi 未连/有线未就绪），下拉刷新或重新进页面 |
 
