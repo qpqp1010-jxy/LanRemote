@@ -1,6 +1,10 @@
 package com.lanremote.host;
 
+import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.view.KeyEvent;
 
 import com.lanremote.protocol.AppMeta;
 import com.lanremote.protocol.JsonCodec;
@@ -19,6 +23,7 @@ public final class CommandProcessor {
     private static final int MAX_ICON_APPS = 600;
 
     private final boolean allowSu;
+    private final Context context;
     private final AppRepository appRepository;
     private final AudioController audioController;
     private final AppLauncher appLauncher;
@@ -26,6 +31,7 @@ public final class CommandProcessor {
     public CommandProcessor(Context context, boolean allowSu) {
         Context appContext = context.getApplicationContext();
         this.allowSu = allowSu;
+        this.context = appContext;
         this.appRepository = new AppRepository(appContext);
         this.audioController = new AudioController(appContext, allowSu);
         this.appLauncher = new AppLauncher(appContext, allowSu);
@@ -150,10 +156,78 @@ public final class CommandProcessor {
             session.sendResult(false, "KEY", "无法识别的按键：" + token);
             return;
         }
-        ShellExecutor.Result result = ShellExecutor.runWithFallback(
+
+        // 1) 首选 shell / su：root 或系统签名的 input 能注入任意按键
+        ShellExecutor.Result shell = ShellExecutor.runWithFallback(
                 new String[]{"input", "keyevent", String.valueOf(code)}, allowSu);
-        boolean ok = ShellExecutor.isUsable(result);
+        boolean ok = ShellExecutor.isUsable(shell);
+        StringBuilder detail = new StringBuilder("shell=").append(shell.summary());
+
+        // 2) 无 root 时，用无障碍全局动作兜底（返回/主页/最近任务/锁屏/电源菜单）
+        if (!ok && Build.VERSION.SDK_INT >= 16) {
+            int action = accessibilityActionFor(code);
+            if (action > 0) {
+                if (KeyAccessibilityService.perform(action)) {
+                    ok = true;
+                    detail = new StringBuilder("accessibility=").append(action);
+                } else {
+                    detail.append("；无障碍未开启或执行失败");
+                }
+            }
+        }
+
+        // 3) 主页再兜底：直接发 CATEGORY_HOME Intent
+        if (!ok && code == KeyEvent.KEYCODE_HOME && launchHome()) {
+            ok = true;
+            detail = new StringBuilder("home-intent");
+        }
+
+        if (!ok) {
+            if (code == KeyEvent.KEYCODE_MENU) {
+                detail.append("；MENU 键在无 root 时没有通用注入方式（需 root/su）");
+            } else if (code == KeyEvent.KEYCODE_POWER) {
+                detail.append("；POWER 键需 root/su，无障碍下只能锁屏/电源菜单");
+            }
+        }
         session.sendResult(ok, "KEY",
-                ok ? ("已发送按键 " + code) : ("按键注入失败：" + result.summary()), code);
+                ok ? ("已执行按键 " + code + "（" + detail + "）")
+                        : ("按键失败：" + detail), code);
+    }
+
+    private static int accessibilityActionFor(int code) {
+        if (Build.VERSION.SDK_INT < 16) {
+            return 0;
+        }
+        if (code == KeyEvent.KEYCODE_BACK) {
+            return AccessibilityService.GLOBAL_ACTION_BACK;
+        }
+        if (code == KeyEvent.KEYCODE_HOME) {
+            return AccessibilityService.GLOBAL_ACTION_HOME;
+        }
+        if (code == KeyEvent.KEYCODE_APP_SWITCH) {
+            return AccessibilityService.GLOBAL_ACTION_RECENTS;
+        }
+        if (code == KeyEvent.KEYCODE_POWER) {
+            if (Build.VERSION.SDK_INT >= 28) {
+                return AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN;
+            }
+            if (Build.VERSION.SDK_INT >= 21) {
+                return AccessibilityService.GLOBAL_ACTION_POWER_DIALOG;
+            }
+        }
+        return 0;
+    }
+
+    private boolean launchHome() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_MAIN);
+            intent.addCategory(Intent.CATEGORY_HOME);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            return true;
+        } catch (Throwable t) {
+            StatusBus.log("启动桌面失败：" + t);
+            return false;
+        }
     }
 }

@@ -36,6 +36,8 @@ public class RemoteServerService extends Service {
         intent.setAction(ACTION_START);
         intent.putExtra(EXTRA_PORT, port);
         intent.putExtra(EXTRA_ALLOW_SU, allowSu);
+        // 记录“用户期望服务运行”，看门狗据此决定要不要自动拉起
+        new Prefs(context).setServiceRunning(true);
         if (Build.VERSION.SDK_INT >= 26) {
             context.startForegroundService(intent);
         } else {
@@ -44,6 +46,8 @@ public class RemoteServerService extends Service {
     }
 
     public static void stop(Context context) {
+        // 先清标记：用户主动停止后，看门狗不再自动拉起
+        new Prefs(context).setServiceRunning(false);
         context.stopService(new Intent(context, RemoteServerService.class));
     }
 
@@ -95,6 +99,10 @@ public class RemoteServerService extends Service {
         }
         // 启动失败（engine == null）时保留 StatusBus 里的错误文案，不在这里覆盖
         StatusBus.log("前台服务已销毁");
+        // 被系统/用户停掉后，交给看门狗在 5 秒后自动重启（用户主动停止时标记为 false，不会重启）
+        if (prefs != null && prefs.isServiceRunning() && prefs.isAutoRestart()) {
+            WatchdogService.notifyMainServiceStopped(this);
+        }
         super.onDestroy();
     }
 

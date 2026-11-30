@@ -1,9 +1,15 @@
 package com.lanremote.client;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.View;
 import android.widget.Button;
@@ -29,6 +35,7 @@ public class MainActivity extends Activity implements RemoteClient.Listener {
     private static final int COLOR_OK = 0xFF127C3C;
     private static final int COLOR_WARN = 0xFFB25E00;
     private static final int COLOR_ERROR = 0xFFB3261E;
+    private static final int REQ_NOTIFICATIONS = 2001;
 
     private EditText etIp;
     private EditText etPort;
@@ -156,6 +163,7 @@ public class MainActivity extends Activity implements RemoteClient.Listener {
 
         setControlsEnabled(false);
         renderCurrentState();
+        requestNotificationPermissionIfNeeded();
     }
 
     @Override
@@ -296,6 +304,36 @@ public class MainActivity extends Activity implements RemoteClient.Listener {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},
+                    REQ_NOTIFICATIONS);
+        }
+    }
+
+    /** 后台/息屏保活：请求加入电池优化白名单（系统会弹一次确认框）。 */
+    private void requestIgnoreBatteryOptimizationsIfNeeded() {
+        if (Build.VERSION.SDK_INT < 23) {
+            return;
+        }
+        try {
+            PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+            if (powerManager == null
+                    || powerManager.isIgnoringBatteryOptimizations(getPackageName())) {
+                return;
+            }
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable ignored) {
+            // 部分 ROM 没有该设置页，用户可手动到电池设置里放开
+        }
+    }
+
     private static boolean isValidIpv4(String value) {
         if (value == null) {
             return false;
@@ -332,6 +370,9 @@ public class MainActivity extends Activity implements RemoteClient.Listener {
     @Override
     public void onConnected(String host, int port, HelloInfo hello) {
         showConnectedUi();
+        // 前台服务 + 锁：让连接在后台/息屏时不被冻结
+        ConnectionKeepAliveService.start(this, host, port);
+        requestIgnoreBatteryOptimizationsIfNeeded();
         if (hello != null) {
             tvDevice.setText("被控端：" + hello.device + "  " + hello.ip + ":" + hello.port
                     + "  (协议 v" + hello.version + ")");
@@ -348,11 +389,13 @@ public class MainActivity extends Activity implements RemoteClient.Listener {
 
     @Override
     public void onDisconnected(String reason) {
+        ConnectionKeepAliveService.stop(this);
         showDisconnectedUi(TextUtils.isEmpty(reason) ? "未连接" : reason, COLOR_WARN);
     }
 
     @Override
     public void onError(String message) {
+        ConnectionKeepAliveService.stop(this);
         showDisconnectedUi("连接失败：" + (message == null ? "" : message), COLOR_ERROR);
         toast(message);
     }

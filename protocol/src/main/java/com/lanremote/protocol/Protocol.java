@@ -12,10 +12,16 @@ public final class Protocol {
 
     /** 客户端心跳间隔。 */
     public static final int HEARTBEAT_INTERVAL_MS = 10000;
-    /** 客户端多久收不到任何数据就判定连接死亡。 */
-    public static final int HEARTBEAT_TIMEOUT_MS = 35000;
-    /** 服务端单次 read 的超时（客户端每 10s 有 PING，90s 无数据说明对端已死）。 */
-    public static final int SERVER_READ_TIMEOUT_MS = 90000;
+    /**
+     * 客户端多久收不到任何数据就判定连接死亡。
+     * 放宽到 5 分钟：控制端在后台/息屏时心跳可能被系统延迟，太短会误判掉线。
+     */
+    public static final int HEARTBEAT_TIMEOUT_MS = 300000;
+    /**
+     * 服务端单次 read 的超时（客户端每 10s 有 PING；放宽到 15 分钟，
+     * 避免控制端后台被冻结时被误判为掉线）。
+     */
+    public static final int SERVER_READ_TIMEOUT_MS = 900000;
 
     public static final String CMD_HELLO = "HELLO";
     public static final String CMD_PING = "PING";

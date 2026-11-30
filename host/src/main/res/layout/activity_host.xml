@@ -114,6 +114,14 @@
             android:textColor="#FF33475B"
             android:textSize="13sp" />
 
+        <CheckBox
+            android:id="@+id/cbWatchdog"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="被关闭/被杀后自动重启服务（看门狗）"
+            android:textColor="#FF33475B"
+            android:textSize="13sp" />
+
         <Button
             android:id="@+id/btnOverlay"
             android:layout_width="match_parent"
@@ -121,6 +129,15 @@
             android:layout_marginTop="6dp"
             android:textSize="12sp"
             android:text="授予悬浮窗权限（Android 10+ 启动应用需要）"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnAccessibility"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textSize="12sp"
+            android:text="开启无障碍按键服务（无 root 时返回/主页/电源需要）"
             android:visibility="gone" />
 
         <TextView

@@ -21,7 +21,7 @@
 │        ├─ lan-connect  线程：Socket.connect(ip, port, 6s)                     │
 │        ├─ lan-reader   线程：FrameCodec.read → 按 type 分发                     │
 │        ├─ lan-writer   线程：所有指令写 Socket（按钮点击只入队）                │
-│        ├─ lan-heartbeat 线程：每 10s 发 PING，35s 无数据判定掉线                │
+│        ├─ lan-heartbeat 线程：每 10s 发 PING，5 分钟无数据判定掉线              │
 │        └─ Handler(main)：所有 Listener 回调回主线程 → 更新 UI / RecyclerView    │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     │ TCP，长度前缀分帧（支持多控制端并发）
@@ -160,8 +160,8 @@ type=1 (TEXT)
 
 **断线检测**
 
-* 控制端：每 10s 发 `PING`；35s 没收到任何帧 → 关闭 socket 并提示“心跳超时”，支持重新连接。
-* 被控端：`socket.setSoTimeout(90s)`；90s 没读到任何帧（正常情况下每 10s 有 PING）→ 关闭会话，等待下一个控制端。
+* 控制端：每 10s 发 `PING`；5 分钟没收到任何帧 → 关闭 socket 并提示“心跳超时”，支持重新连接。
+* 被控端：`socket.setSoTimeout(15min)`；15 分钟没读到任何帧（正常情况下每 10s 有 PING）→ 关闭会话，等待下一个控制端。
 * 多客户端：每个 `accept` 建立独立会话（默认上限 8 个），一个控制端掉线不影响其他控制端；超过上限时服务端返回 `RESULT{ok:false,cmd:"HELLO"}` 后关闭连接，控制端会显示“被控端连接数已满”。
 
 ---
@@ -204,15 +204,18 @@ LanRemote/
 │       │   ├── AppLauncher.java          # 启动应用（三级回退）
 │       │   ├── DeviceInfo.java           # 局域网 IP（网卡枚举 + WifiManager 兜底）
 │       │   ├── StatusBus.java            # Service → Activity 的极简事件总线
-│       │   ├── Prefs.java                # 端口/su/自启
+│       │   ├── KeyAccessibilityService.java # 无 root 按键兜底（返回/主页/锁屏等）
+│       │   ├── WatchdogService.java       # 被停止/被杀后自动重启主服务
+│       │   ├── Prefs.java                # 端口/su/自启/自动重启/应运行标记
 │       │   └── BootReceiver.java         # 开机自启
-│       └── res/  layout/values/values-v21/mipmap-*/drawable-*
+│       └── res/  layout/values/values-v21/mipmap-*/drawable-*/xml/
 ├── client/                                      # 控制端 App（com.lanremote.client）
 │   └── src/main/
 │       ├── AndroidManifest.xml
 │       ├── java/com/lanremote/client/
 │       │   ├── MainActivity.java   # 输入 IP/端口、连接、音量/按键、应用列表
-│       │   ├── RemoteClient.java   # 单例 Socket 客户端 + 心跳 + 主线程回调
+│       │   ├── RemoteClient.java   # 单例 Socket 客户端 + 心跳 + lan-writer 写队列
+│       │   ├── ConnectionKeepAliveService.java # 连接期间前台保活 + Wi-Fi/CPU 锁
 │       │   ├── AppAdapter.java     # RecyclerView 适配器 + 图标 LruCache
 │       │   └── Prefs.java          # 记住上次 IP/端口
 │       └── res/ layout/values/values-v21/mipmap-*
@@ -231,8 +234,13 @@ LanRemote/
 * `RemoteServerService` 是**前台 Service**：`startForeground()` + 常驻通知（API 26+ 先建 NotificationChannel）。
 * `onStartCommand` 返回 `START_STICKY`；进程被杀后系统以 `null Intent` 重建，此时从 `SharedPreferences` 恢复端口。
 * `onStartCommand` 里如果端口变了会先 `engine.stop()` 再重建 `ServerEngine`。
-* 可选 `BootReceiver` 开机自启（界面上有开关，默认开启）。
-* 建议在白板系统设置里：允许自启动、关闭电池优化、保持后台运行。
+* 可选 `BootReceiver` 开机自启（`BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` / `QUICKBOOT_POWERON`，界面上有开关，默认开启）。
+* **看门狗 `WatchdogService`（v1.4 新增，默认开启）**——服务被关闭/被杀后自动重启：
+  * 主服务 `onDestroy`（被用户或系统停掉）→ 广播 → `AlarmManager` 5 秒后重启主服务；
+  * 进程被直接杀掉 → 每 60 秒的 `setInexactRepeating` 兜底检查（`getRunningServices` 判断主服务是否在跑）；
+  * 用户在界面点「停止服务」会写 `service_should_run=false`，看门狗不再拉起（再点启动即可恢复）；
+  * 界面新增开关「被关闭/被杀后自动重启服务（看门狗）」，可随时关闭。
+* 建议在白板系统设置里：允许自启动、关闭电池优化、保持后台运行（部分 ROM 的“清理后台”会把看门狗一起清掉）。
 
 ### 4.2 音量的三条路径（每条都回读验证）
 
@@ -268,7 +276,8 @@ LanRemote/
 * 连接/断开全部异步：`connect()` 立即返回，`lan-connect` 线程完成 `connect(timeout=6s)`。
 * **所有 Socket 写都在 `lan-writer` 单线程**：音量/按键/刷新/自动拉列表等按钮点击只是把指令入队，绝不在主线程写 Socket。Android 从 API 11 起在主线程做 `SocketOutputStream.write()` 会抛 `NetworkOnMainThreadException`，表现为“点按钮 App 直接闪退、指令没发出去”（1.1 及以前版本的问题，1.2 修复）。
 * 握手：服务端连接后立即发 `RESULT{cmd:HELLO}`；控制端在收到首帧前 `setSoTimeout(8s)`，超时提示“握手超时”；收到后改为无限等待。
-* 心跳：`ScheduledExecutorService` 每 10s 发 `PING`，35s 无数据判死并回调 `onDisconnected`。
+* 心跳：`ScheduledExecutorService` 每 10s 发 `PING`，5 分钟无数据判死并回调 `onDisconnected`。
+* 后台保活：连接成功后启动前台服务 `ConnectionKeepAliveService`（常驻通知），持 `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_HIGH_PERF`，避免后台/息屏时进程被冻结、心跳停发；断开时自动停止。建议再把控制端加入“电池 → 不限制/允许后台”。
 * `generation` 计数器丢弃旧连接的迟到回调，避免“上一次连接的报错覆盖新连接状态”。
 * `RemoteClient` 是进程单例，Activity 在 `onStart` 注册监听、`onStop` 注销；旋转屏幕（`configChanges`）不重连。
 * 失败提示按异常类型区分：`ConnectException`（端口没监听/服务没开）、`SocketTimeoutException`（超时/AP 隔离）、`NoRouteToHostException`（网络不可达）、`UnknownHostException`（IP 写错）。
@@ -310,6 +319,29 @@ python tools/multi_client_test.py --host 192.168.1.51 --port 8899 --clients 3
 
 > 说明：目前控制端 App 仍是“一次连一个被控端”。如果你需要**一个控制端同时管理多台白板**
 > （每台独立的应用列表/图标、可切换），那是控制端 UI 层的下一项改造，可以在此基础上继续做。
+
+### 4.8 按键注入与后台保活（v1.3）
+
+**按键**：`input keyevent` 需要 `INJECT_EVENTS`（shell/系统签名），普通 App 执行会得到：
+
+```
+SecurityException: Injecting input events requires the caller ... to have the INJECT_EVENTS permission
+```
+
+所以旧版只有音量键能用（音量的兜底是 `AudioManager`）。v1.3 的 `KEY:` 处理顺序：
+
+| 顺序 | 方式 | 支持按键 | 条件 |
+| --- | --- | --- | --- |
+| 1 | `input keyevent` / `su -c input keyevent` | 全部 | root 或系统签名；或勾选「允许 su」且设备已 root |
+| 2 | 无障碍全局动作 | BACK、HOME、RECENTS、锁屏/电源菜单 | 系统设置 → 无障碍 → 开启「局域网被控端按键服务」 |
+| 3 | `CATEGORY_HOME` Intent | HOME | 允许后台启动 Activity（悬浮窗权限有帮助） |
+
+无 root 且未开无障碍时，**MENU 键无法注入**；POWER 只能锁屏或弹电源菜单
+（真正的关机/开机需要 root 或系统签名）。被控端界面新增「开启无障碍按键服务」按钮，点一下跳到系统设置。
+
+**后台保活**：控制端连接成功后启动 `ConnectionKeepAliveService` 前台服务，持
+`PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_HIGH_PERF`；心跳超时放宽到 5 分钟、服务端读超时 15 分钟。
+建议在手机设置里把控制端设为「不限制电池/允许后台」，否则部分厂商 ROM 的 Doze/省电策略仍可能断网。
 
 ---
 
@@ -473,6 +505,7 @@ GitHub 建仓时给的默认模板是：
 4. 点「启动服务」，状态变绿色「服务运行中」，通知栏出现常驻通知。
 5. 建议同时做：
    * 点「授予悬浮窗权限」并允许（Android 10+ 启动应用的成功率大幅提升）；
+   * 点「开启无障碍按键服务」，在系统设置 → 无障碍里开启本应用（无 root 时 BACK/HOME/锁屏需要）；
    * 系统设置 → 电池 → 本应用 → 不限制/允许后台；
    * 系统设置 → 自启动/后台弹出界面 → 允许本应用；
    * 若白板已 root，勾选「允许 su 提权执行 shell」后**重启服务**（音量、按键、启动应用都会更可靠）。
@@ -511,9 +544,10 @@ GitHub 建仓时给的默认模板是：
 | 7 | 手机连接 | 状态“已连接”，显示被控端设备名，应用列表带图标 |
 | 8 | 手机点音量/按键/应用 | 白板响应；手机底部显示执行结果（失败为红字） |
 | 9 | 手机杀进程重开 | 能自动记住 IP/端口；重新连接时被控端日志出现“新控制端接入” |
-| 10 | 手机开飞行模式再恢复 | 控制端 35s 内提示心跳超时；恢复后重连成功 |
+| 10 | 手机开飞行模式再恢复 | 控制端 5 分钟内提示心跳超时；恢复后重连成功 |
 | 11 | 多控制端并发 | `python tools/multi_client_test.py --host <白板IP> --port 8899 --clients 3` 输出 `PASS`；被控端显示“3 个（…）” |
 | 12 | 白板杀掉 App 再打开 | 服务可重新启动；若开了自启，重启白板后服务自动运行 |
+| 13 | 看门狗：`adb shell am force-stop com.lanremote.host`（或从最近任务划掉） | 5 秒内（最多 60 秒）服务自动恢复，`lan_probe.py hello` 重新可连 |
 
 调试命令：
 
@@ -578,6 +612,10 @@ media: Permission denied
 | 连上但应用列表为空 | 没声明 `QUERY_ALL_PACKAGES`，或 Android 11+ 安装的是旧包，重装即可 |
 | 图标显示默认图标 | 该应用图标解析失败（极少见）；控制端会继续用默认图标，不影响点击启动 |
 | 点应用没反应 | Android 10+ 后台启动限制 → 授予悬浮窗/root；看被控端日志与 `RESULT` 的 `msg` |
+| 被关闭后没有自动重启 | 确认界面「被关闭/被杀后自动重启服务」已勾选；`am force-stop` 属于系统强制停止，部分 ROM 会连看门狗一起杀掉，最多 60 秒闹钟兜底；把本应用加入电池/自启动白名单 |
+| 我主动停了服务又被拉起 | 点「停止服务」会写 `service_should_run=false`，看门狗不会再拉起；若仍被拉起说明是开机广播或 ROM 行为 |
+| 返回/主页/菜单/电源没反应 | `input keyevent` 需要 `INJECT_EVENTS`。v1.3 起：开无障碍可支持 BACK/HOME/RECENTS/锁屏；MENU 和真正的电源开关需要 root/su。看控制端底部 `RESULT` 提示 |
+| 后台一会儿就断开 | v1.3 已加前台服务 + CPU/Wi-Fi 锁，心跳放宽到 5 分钟；仍断请把控制端设为“不限制电池/允许后台”，并关闭厂商省电策略 |
 | 音量按钮返回失败 | 看被控端日志：`shell ... 未生效` + `AudioManager ...`；确认媒体流没被静音、音量上限 |
 | 点音量/按键按钮 App 闪退 | 1.1 及以前在主线程写 Socket 会抛 `NetworkOnMainThreadException`；安装 1.2+（写操作已移到 `lan-writer`） |
 | 白板重启后服务没起 | 自启开关是否打开；系统是否禁止了自启动；`RECEIVE_BOOT_COMPLETED` 是否被 ROM 拦截 |

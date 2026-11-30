@@ -36,8 +36,10 @@ public class HostActivity extends Activity implements StatusBus.Listener {
     private Button btnStart;
     private Button btnStop;
     private Button btnOverlay;
+    private Button btnAccessibility;
     private CheckBox cbSu;
     private CheckBox cbAuto;
+    private CheckBox cbWatchdog;
 
     private Prefs prefs;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -64,8 +66,11 @@ public class HostActivity extends Activity implements StatusBus.Listener {
         btnStart = (Button) findViewById(R.id.btnStart);
         btnStop = (Button) findViewById(R.id.btnStop);
         btnOverlay = (Button) findViewById(R.id.btnOverlay);
+        btnAccessibility = (Button) findViewById(R.id.btnAccessibility);
         cbSu = (CheckBox) findViewById(R.id.cbSu);
         cbAuto = (CheckBox) findViewById(R.id.cbAuto);
+        cbWatchdog = (CheckBox) findViewById(R.id.cbWatchdog);
+        cbWatchdog.setChecked(prefs.isAutoRestart());
 
         etPort.setText(String.valueOf(prefs.getPort()));
         cbSu.setChecked(prefs.isAllowSu());
@@ -97,10 +102,30 @@ public class HostActivity extends Activity implements StatusBus.Listener {
                 prefs.setAutoStart(cbAuto.isChecked());
             }
         });
+        cbWatchdog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean enabled = cbWatchdog.isChecked();
+                prefs.setAutoRestart(enabled);
+                if (enabled) {
+                    WatchdogService.start(HostActivity.this);
+                    toast("已开启自动重启，被关闭后 5 秒内自动拉起");
+                } else {
+                    WatchdogService.stop(HostActivity.this);
+                    toast("已关闭自动重启");
+                }
+            }
+        });
         btnOverlay.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openOverlaySettings();
+            }
+        });
+        btnAccessibility.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAccessibilitySettings();
             }
         });
 
@@ -114,6 +139,7 @@ public class HostActivity extends Activity implements StatusBus.Listener {
         StatusBus.addListener(this);
         tvLog.setText(StatusBus.dumpLogs());
         updateOverlayButton();
+        updateAccessibilityButton();
         uiHandler.postDelayed(refreshIpTask, 1000L);
     }
 
@@ -146,6 +172,9 @@ public class HostActivity extends Activity implements StatusBus.Listener {
         prefs.setPort(port);
         prefs.setAllowSu(cbSu.isChecked());
         RemoteServerService.start(this, port, cbSu.isChecked());
+        if (prefs.isAutoRestart()) {
+            WatchdogService.start(this);
+        }
         tvStatus.setText("正在启动服务…");
         tvStatus.setTextColor(COLOR_WARN);
     }
@@ -173,6 +202,25 @@ public class HostActivity extends Activity implements StatusBus.Listener {
         btnOverlay.setText(granted
                 ? "悬浮窗权限：已授予（利于 Android 10+ 后台启动应用）"
                 : "授予悬浮窗权限（Android 10+ 后台启动应用需要）");
+    }
+
+    private void updateAccessibilityButton() {
+        if (Build.VERSION.SDK_INT < 16) {
+            btnAccessibility.setVisibility(View.GONE);
+            return;
+        }
+        btnAccessibility.setVisibility(View.VISIBLE);
+        btnAccessibility.setText(KeyAccessibilityService.isReady()
+                ? "无障碍按键：已开启（返回/主页/最近任务/锁屏）"
+                : "开启无障碍按键服务（无 root 时按键需要）");
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (Throwable t) {
+            toast("请手动到 系统设置 → 无障碍 中开启本应用");
+        }
     }
 
     private void openOverlaySettings() {

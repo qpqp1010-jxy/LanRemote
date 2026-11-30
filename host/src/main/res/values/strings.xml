@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">局域网被控端</string>
+    <string name="accessibility_label">局域网被控端按键服务</string>
+    <string name="accessibility_desc">无 root 时用于远程执行返回、主页、最近任务、锁屏/电源菜单等全局操作。</string>
 </resources>
